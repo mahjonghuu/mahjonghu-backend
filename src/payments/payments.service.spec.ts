@@ -73,6 +73,19 @@ describe('bookingPrice', () => {
     });
   });
 
+  it('prices each half-hour-aligned booking block by its start', () => {
+    // Monday 15:30–16:30 crosses into happy hour at the regular rate.
+    expect(price('2026-10-19T08:30:00Z', 1)).toEqual({
+      hourlyRateIdr: '100000',
+      amount: 100000n,
+    });
+    // Monday 18:30–19:30 crosses out of happy hour at the discounted rate.
+    expect(price('2026-10-19T11:30:00Z', 1)).toEqual({
+      hourlyRateIdr: '60000',
+      amount: 60000n,
+    });
+  });
+
   it('checks selected weekdays, weekends, and the actual day after midnight', () => {
     expect(price('2026-10-24T09:00:00Z', 2)).toEqual({
       hourlyRateIdr: '100000',
@@ -149,6 +162,8 @@ describe('PaymentsService', () => {
       findOne: vi.fn().mockResolvedValue({
         id: outletId,
         timezone: 'Asia/Jakarta',
+        openingHour: 12,
+        closingHour: 22,
         hourlyRateIdr: '100000',
         rateTiers: [{ durationHours: 2, rate: 80000 }],
       }),
@@ -215,7 +230,7 @@ describe('PaymentsService', () => {
       customerEmail: 'ADA@example.com',
       sessions: [
         { tableId, startsAt, durationHours: 1 },
-        { tableId, startsAt: '2026-10-14T05:00:00.000Z', durationHours: 3 },
+        { tableId, startsAt: '2026-10-14T05:30:00.000Z', durationHours: 3 },
       ],
     };
 
@@ -274,7 +289,7 @@ describe('PaymentsService', () => {
     expect(tableQuery.orderBy).toHaveBeenCalledWith('table.id', 'ASC');
   });
 
-  it('checks overnight checkout bounds in the outlet timezone before holding tables', async () => {
+  it('validates local start alignment and operating hours before holding tables', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     const reachedTableLookup = new Error('Reached table lookup');
@@ -322,7 +337,17 @@ describe('PaymentsService', () => {
     await expect(checkout('2026-10-13T15:00:00.000Z', 4)).rejects.toBe(
       reachedTableLookup,
     );
-    expect(getMany).toHaveBeenCalledTimes(2);
+    // 13:00 opening, 22:30–02:30, and 02:30–03:30 local.
+    await expect(checkout('2026-10-13T06:00:00.000Z', 1)).rejects.toBe(
+      reachedTableLookup,
+    );
+    await expect(checkout('2026-10-13T15:30:00.000Z', 4)).rejects.toBe(
+      reachedTableLookup,
+    );
+    await expect(checkout('2026-10-13T19:30:00.000Z', 1)).rejects.toBe(
+      reachedTableLookup,
+    );
+    expect(getMany).toHaveBeenCalledTimes(5);
 
     // 04:00–05:00, 12:00–13:00, and overrunning the next-day close.
     await expect(checkout('2026-10-13T21:00:00.000Z', 1)).rejects.toMatchObject(
@@ -340,7 +365,22 @@ describe('PaymentsService', () => {
         status: 400,
       },
     );
-    expect(getMany).toHaveBeenCalledTimes(2);
+    // A half-hour overrun, invalid alignment, and invalid dates never lock tables.
+    for (const start of [
+      '2026-10-13T20:30:00.000Z',
+      '2026-10-13T06:15:00.000Z',
+      '2026-10-13T06:30:01.000Z',
+      '2026-10-13T06:30:00.001Z',
+      'not-a-date',
+    ]) {
+      await expect(checkout(start, 1)).rejects.toMatchObject({ status: 400 });
+    }
+    for (const duration of [0, 1.5, 11]) {
+      await expect(
+        checkout('2026-10-13T06:30:00.000Z', duration),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(getMany).toHaveBeenCalledTimes(5);
 
     outlet.closingHour = 0;
     await expect(checkout('2026-10-13T16:00:00.000Z', 1)).rejects.toBe(
@@ -355,7 +395,10 @@ describe('PaymentsService', () => {
     await expect(checkout('2026-10-13T16:00:00.000Z', 1)).rejects.toBe(
       reachedTableLookup,
     );
-    expect(getMany).toHaveBeenCalledTimes(4);
+    await expect(checkout('2026-10-13T16:30:00.000Z', 1)).rejects.toMatchObject(
+      { status: 400 },
+    );
+    expect(getMany).toHaveBeenCalledTimes(7);
   });
 
   it('rejects a private checkout before creating a booking hold', async () => {

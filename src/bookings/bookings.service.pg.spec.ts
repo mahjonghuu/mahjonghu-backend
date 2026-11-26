@@ -16,10 +16,13 @@ import { BookingsService } from './bookings.service.js';
 const databaseUrl = process.env.PAYMENTS_TEST_DATABASE_URL;
 const schema = `booking_lookup_test_${randomUUID().replaceAll('-', '')}`;
 
-/** Exercises phone matching and the public projection against actual PostgreSQL rows. */
-describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
+/** Exercises public availability and phone lookup against actual PostgreSQL rows. */
+describe.skipIf(!databaseUrl)('BookingsService PostgreSQL', () => {
   let admin: DataSource;
   let dataSource: DataSource;
+  let outletId: string;
+  let tableId: string;
+  let service: BookingsService;
 
   beforeAll(async () => {
     admin = new DataSource({ type: 'postgres', url: databaseUrl });
@@ -47,17 +50,6 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
     });
     await dataSource.initialize();
     await dataSource.runMigrations();
-  });
-
-  afterAll(async () => {
-    if (dataSource?.isInitialized) await dataSource.destroy();
-    if (admin?.isInitialized) {
-      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      await admin.destroy();
-    }
-  });
-
-  it('returns all sessions for normalized phones, ordered recently first, with expired holds and no identity or payment details', async () => {
     const outlet = (await dataSource.query(
       `INSERT INTO outlets (name, city, address)
        VALUES ('Jakarta outlet', 'Jakarta', 'Test street') RETURNING id`,
@@ -67,6 +59,8 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
        VALUES ($1, 'Blue table') RETURNING id`,
       [outlet[0].id],
     )) as { id: string }[];
+    outletId = outlet[0].id;
+    tableId = table[0].id;
     const futureHold = new Date(Date.now() + 60_000);
     const pastHold = new Date(Date.now() - 60_000);
     const cases = [
@@ -96,7 +90,7 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
       },
       {
         phone: '081234567890',
-        startsAt: '2030-01-04T05:00:00.000Z',
+        startsAt: '2030-01-04T05:30:00.000Z',
         status: 'confirmed',
         hold: futureHold,
       },
@@ -125,8 +119,8 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
          RETURNING id`,
         [
           `PRIVATEBOOKING${index}`,
-          outlet[0].id,
-          table[0].id,
+          outletId,
+          tableId,
           row.phone,
           row.startsAt,
           row.status,
@@ -141,12 +135,25 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
       );
     }
 
-    const service = new BookingsService(
+    service = new BookingsService(
       dataSource.getRepository(BookingEntity),
       dataSource.getRepository(TableEntity),
       dataSource.getRepository(OutletEntity),
-      {} as OutletAccessService,
+      {
+        allowed: vi.fn().mockResolvedValue(true),
+      } as unknown as OutletAccessService,
     );
+  });
+
+  afterAll(async () => {
+    if (dataSource?.isInitialized) await dataSource.destroy();
+    if (admin?.isInitialized) {
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await admin.destroy();
+    }
+  });
+
+  it('returns all sessions for normalized phones, ordered recently first, with expired holds and no identity or payment details', async () => {
     const bookings = [
       {
         outletName: 'Jakarta outlet',
@@ -187,5 +194,20 @@ describe.skipIf(!databaseUrl)('BookingsService PostgreSQL phone lookup', () => {
     expect(await service.lookupByPhone('081111111111')).toEqual({
       bookings: [],
     });
+  });
+
+  it('excludes a half-hour overlap and allows half-hour starts adjacent to a booking', async () => {
+    // The confirmed booking runs from 05:30 to 06:30 UTC.
+    const available = [{ tableId, tableName: 'Blue table' }];
+    for (const [startsAt, expected] of [
+      ['2030-01-04T04:30:00.000Z', available],
+      ['2030-01-04T05:00:00.000Z', []],
+      ['2030-01-04T06:00:00.000Z', []],
+      ['2030-01-04T06:30:00.000Z', available],
+    ] as const) {
+      await expect(
+        service.findAvailable({ outletId, startsAt, durationHours: 1 }),
+      ).resolves.toEqual(expected);
+    }
   });
 });

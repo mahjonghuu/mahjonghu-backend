@@ -599,6 +599,7 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /** Validates whole-hour sessions against the outlet's local operating day. */
   private validateRequestedSessions(
     dto: CreateDokuCheckoutDto,
     timeZone: string,
@@ -612,31 +613,40 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       second: '2-digit',
       hourCycle: 'h23',
     });
+    const minutesPerDay = 24 * 60;
+    const openingMinute = openingHour * 60;
     const overnight = closingHour < openingHour;
-    const localClosingHour = overnight ? closingHour + 24 : closingHour;
+    const closingMinute = closingHour * 60 + (overnight ? minutesPerDay : 0);
     for (const session of dto.sessions) {
       const startsAt = new Date(session.startsAt);
-      const parts = formatter.formatToParts(startsAt);
-      const localPart = (type: Intl.DateTimeFormatPartTypes) =>
-        Number(parts.find((part) => part.type === type)?.value);
-      const localHour = localPart('hour');
-      // Morning hours belong to the preceding operating day only when overnight.
-      const localStartHour =
-        overnight && localHour < openingHour ? localHour + 24 : localHour;
+      const timestamp = startsAt.getTime();
       if (
-        !Number.isFinite(startsAt.getTime()) ||
-        startsAt.getTime() <= Date.now() ||
+        !Number.isFinite(timestamp) ||
+        timestamp <= Date.now() ||
         !Number.isSafeInteger(session.durationHours) ||
         session.durationHours < 1 ||
         session.durationHours > 10 ||
-        !Number.isSafeInteger(
-          startsAt.getTime() + session.durationHours * 3_600_000,
-        ) ||
-        localStartHour < openingHour ||
-        localStartHour + session.durationHours > localClosingHour ||
-        localPart('minute') !== 0 ||
-        localPart('second') !== 0 ||
+        !Number.isSafeInteger(timestamp + session.durationHours * 3_600_000) ||
         startsAt.getUTCMilliseconds() !== 0
+      ) {
+        throw new BadRequestException('Jadwal booking tidak valid.');
+      }
+
+      const parts = formatter.formatToParts(startsAt);
+      const localPart = (type: Intl.DateTimeFormatPartTypes) =>
+        Number(parts.find((part) => part.type === type)?.value);
+      const minute = localPart('minute');
+      const minuteOfDay = localPart('hour') * 60 + minute;
+      // Morning hours belong to the preceding operating day only when overnight.
+      const startMinute =
+        overnight && minuteOfDay < openingMinute
+          ? minuteOfDay + minutesPerDay
+          : minuteOfDay;
+      if (
+        (minute !== 0 && minute !== 30) ||
+        localPart('second') !== 0 ||
+        startMinute < openingMinute ||
+        startMinute + session.durationHours * 60 > closingMinute
       ) {
         throw new BadRequestException('Jadwal booking tidak valid.');
       }
